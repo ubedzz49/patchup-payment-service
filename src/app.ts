@@ -118,7 +118,11 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
 
   app.get("/admin/payouts", async (req) => {
     requireAdmin(req);
-    const { rows } = await db.query("SELECT * FROM payouts ORDER BY (status = 'released') DESC, released_at DESC LIMIT 200");
+    const { rows } = await db.query(
+      `SELECT o.*, (SELECT l.expert_name FROM payment_lines l WHERE l.expert_id = o.expert_id LIMIT 1) AS expert_name,
+         (SELECT p.label FROM payments p WHERE p.case_id = o.case_id LIMIT 1) AS first_sitting
+       FROM payouts o ORDER BY (o.status = 'released') DESC, o.released_at DESC LIMIT 200`,
+    );
     return { payouts: rows };
   });
 
@@ -175,12 +179,26 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
 
   // case closed: anything paid but never held is refunded in full, then each expert's earnings
   // on the case become a payout
-  app.post<{ Body: { caseId: string } }>("/internal/cases/close", async (req) => {
+  // forfeit = closed for a breach of the conduct terms: paid sittings that never happened are
+  // settled to the panel as if held in full (20% fee as usual) instead of refunded
+  app.post<{ Body: { caseId: string; forfeit?: boolean } }>("/internal/cases/close", async (req) => {
     requireInternal(req);
-    const { caseId } = req.body;
+    const { caseId, forfeit } = req.body;
     await inTx(db, async (tx) => {
       const open = await tx.query("SELECT * FROM payments WHERE case_id = $1 AND status = 'paid' FOR UPDATE", [caseId]);
       for (const p of open.rows) {
+        if (forfeit) {
+          const lines = await tx.query("SELECT expert_id, rate_paise FROM payment_lines WHERE payment_id = $1", [p.id]);
+          const ls = lines.rows.map((l) => ({ expertId: l.expert_id, ratePaise: l.rate_paise }));
+          const s = settle(p.amount_paise, ls, p.minutes, ls.map((l) => l.expertId), false);
+          for (const e of s.experts) {
+            if (e.amount > 0) await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise) VALUES ($1,$2,$3,'expert_share',$4)", [p.id, p.case_id, `expert:${e.expertId}`, e.amount]);
+          }
+          if (s.platform > 0) await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise) VALUES ($1,$2,'platform','platform_fee',$3)", [p.id, p.case_id, s.platform]);
+          await refund(tx, p, s.refund);
+          await tx.query("UPDATE payments SET status = 'settled', settled_at = now() WHERE id = $1", [p.id]);
+          continue;
+        }
         await refund(tx, p, p.amount_paise - p.refunded_paise);
         await tx.query("UPDATE payments SET status = 'refunded', settled_at = now() WHERE id = $1", [p.id]);
       }

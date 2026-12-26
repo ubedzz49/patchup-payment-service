@@ -16,6 +16,8 @@ The provider is a strategy: `sandbox` locally, Razorpay Route / Cashfree escrow 
 | `/admin/payments`, `/admin/payouts`, `/admin/payouts/:id/mark-paid`, `/admin/revenue/summary` | admin |
 | `/internal/settle`, `/internal/cases/close` | services |
 
+v2: `/internal/cases/close` takes `forfeit: true` for a conduct closure. Paid sittings that never happened are then settled to the panel as if held in full (the usual 20% fee) instead of refunded.
+
 ## Run
 
 Part of the local stack (see `local-dev`). On its own:
