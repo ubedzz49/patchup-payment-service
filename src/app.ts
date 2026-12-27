@@ -149,6 +149,30 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
     };
   });
 
+  // v5 analytics: money by month (India time), last 12 months, newest first
+  app.get("/admin/revenue/monthly", async (req) => {
+    requireAdmin(req);
+    const { rows } = await db.query(
+      `SELECT to_char(date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata'), 'YYYY-MM') AS month, kind, COALESCE(sum(amount_paise),0)::bigint AS total
+         FROM ledger WHERE created_at > now() - interval '12 months' GROUP BY 1, 2 ORDER BY 1 DESC`,
+    );
+    const months = new Map<string, Record<string, number>>();
+    for (const r of rows) {
+      const m = months.get(r.month) ?? {};
+      m[r.kind] = Number(r.total);
+      months.set(r.month, m);
+    }
+    return {
+      months: [...months].map(([month, by]) => ({
+        month,
+        collectedPaise: by.charge ?? 0,
+        refundedPaise: by.refund ?? 0,
+        platformPaise: (by.platform_fee ?? 0) + (by.no_join_platform ?? 0) + (by.forfeit ?? 0),
+        expertsPaise: (by.expert_share ?? 0) + (by.no_join_expert ?? 0),
+      })),
+    };
+  });
+
   // ---- internal
   async function refund(tx: pg.PoolClient, p: Record<string, any>, amount: number) {
     if (amount <= 0) return;
@@ -156,6 +180,19 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
     await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise, ref) VALUES ($1,$2,$3,'refund',$4,$5)", [p.id, p.case_id, `payer:${p.payer_id}`, amount, r.refundRef]);
     await tx.query("UPDATE payments SET refunded_paise = refunded_paise + $2 WHERE id = $1", [p.id, amount]);
   }
+
+  // collected and platform share per case, so case-service can group revenue by dispute type
+  app.get("/internal/revenue/by-case", async (req) => {
+    requireInternal(req);
+    const { rows } = await db.query(
+      `SELECT case_id,
+         COALESCE(sum(amount_paise) FILTER (WHERE kind = 'charge'),0)::bigint AS collected,
+         COALESCE(sum(amount_paise) FILTER (WHERE kind = 'refund'),0)::bigint AS refunded,
+         COALESCE(sum(amount_paise) FILTER (WHERE kind IN ('platform_fee','no_join_platform','forfeit')),0)::bigint AS platform
+       FROM ledger GROUP BY case_id`,
+    );
+    return { cases: rows.map((r) => ({ caseId: r.case_id, collectedPaise: Number(r.collected), refundedPaise: Number(r.refunded), platformPaise: Number(r.platform) })) };
+  });
 
   app.post<{ Body: { sittingId: string; billableMinutes: number; expertsPresent: string[]; noJoin: boolean } }>("/internal/settle", async (req) => {
     requireInternal(req);
