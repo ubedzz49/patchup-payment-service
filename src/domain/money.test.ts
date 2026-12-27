@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { priceSitting, settle } from "./money.js";
+import { normalizePayerPhone, pickCredit, priceSitting, remainingTotal, settle } from "./money.js";
 
 const lines = [
   { expertId: "psy", ratePaise: 500 },
@@ -40,5 +40,33 @@ describe("settle", () => {
   it("still balances with awkward amounts", () => {
     const s = settle(10_001, [{ expertId: "a", ratePaise: 300 }, { expertId: "b", ratePaise: 700 }, { expertId: "c", ratePaise: 100 }], 0, ["a", "b", "c"], true);
     expect(sum(s)).toBe(10_001);
+  });
+});
+
+describe("v7 someone else pays", () => {
+  it("uses the case's sponsor credit before a gift, and only when it covers the whole sitting", () => {
+    const pots = [{ id: "big", available: 5000 }, { id: "small", available: 1500 }];
+    expect(pickCredit(1200, pots, [{ id: "gift", available: 9000 }])?.id).toBe("small");
+    expect(pickCredit(6000, pots, [{ id: "gift", available: 9000 }])?.id).toBe("gift");
+    expect(pickCredit(9500, pots, [{ id: "gift", available: 9000 }])).toBeNull();
+    expect(pickCredit(0, pots, [])).toBeNull();
+  });
+  it("adds up what's left to pay, skipping paid, finished and free sittings", () => {
+    const r = [{ expertId: "a", ratePaise: 1000 }];
+    const sittings = [
+      { billable: true, status: "planned", minutes: 15, experts: r },
+      { billable: true, status: "paid", minutes: 60, experts: r },
+      { billable: false, status: "planned", minutes: 10, experts: r },
+      { billable: true, status: "scheduled", minutes: 60, experts: r },
+      { billable: true, status: "completed", minutes: 60, experts: r },
+    ];
+    expect(remainingTotal(sittings, new Set(["s4"]), ["s1", "s2", "s3", "s4", "s5"])).toBe(15_000);
+  });
+  it("accepts Indian mobiles and numbers abroad", () => {
+    expect(normalizePayerPhone("98765 43210")).toBe("9876543210");
+    expect(normalizePayerPhone("+91 98765 43210")).toBe("9876543210");
+    expect(normalizePayerPhone("+971 50 123 4567")).toBe("+971501234567");
+    expect(normalizePayerPhone("12345")).toBeNull();
+    expect(normalizePayerPhone("+12")).toBeNull();
   });
 });
