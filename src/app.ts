@@ -143,7 +143,7 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
     return {
       collectedPaise: by.charge ?? 0,
       refundedPaise: by.refund ?? 0,
-      platformPaise: (by.platform_fee ?? 0) + (by.no_join_platform ?? 0),
+      platformPaise: (by.platform_fee ?? 0) + (by.no_join_platform ?? 0) + (by.forfeit ?? 0),
       expertsPaise: (by.expert_share ?? 0) + (by.no_join_expert ?? 0),
       payouts: Object.fromEntries(payouts.rows.map((r) => [r.status, Number(r.total)])),
     };
@@ -179,14 +179,21 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
 
   // case closed: anything paid but never held is refunded in full, then each expert's earnings
   // on the case become a payout
-  // forfeit = closed for a breach of the conduct terms: paid sittings that never happened are
-  // settled to the panel as if held in full (20% fee as usual) instead of refunded
-  app.post<{ Body: { caseId: string; forfeit?: boolean } }>("/internal/cases/close", async (req) => {
+  // forfeit true = closed for a breach of the conduct terms: paid sittings that never happened
+  // are settled to the panel as if held in full (20% fee as usual) instead of refunded.
+  // forfeit "platform" = the family went silent after day 30: Patch Up keeps what's left
+  app.post<{ Body: { caseId: string; forfeit?: boolean | "platform" } }>("/internal/cases/close", async (req) => {
     requireInternal(req);
     const { caseId, forfeit } = req.body;
     await inTx(db, async (tx) => {
       const open = await tx.query("SELECT * FROM payments WHERE case_id = $1 AND status = 'paid' FOR UPDATE", [caseId]);
       for (const p of open.rows) {
+        if (forfeit === "platform") {
+          const left = p.amount_paise - p.refunded_paise;
+          if (left > 0) await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise) VALUES ($1,$2,'platform','forfeit',$3)", [p.id, p.case_id, left]);
+          await tx.query("UPDATE payments SET status = 'settled', settled_at = now() WHERE id = $1", [p.id]);
+          continue;
+        }
         if (forfeit) {
           const lines = await tx.query("SELECT expert_id, rate_paise FROM payment_lines WHERE payment_id = $1", [p.id]);
           const ls = lines.rows.map((l) => ({ expertId: l.expert_id, ratePaise: l.rate_paise }));
