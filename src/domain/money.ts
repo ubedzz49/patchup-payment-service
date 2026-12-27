@@ -45,3 +45,37 @@ export function settle(paid: number, lines: RateLine[], billableMinutes: number,
   const earnedTotal = experts.reduce((n, e) => n + e.amount, 0) + platform;
   return { refund: Math.max(0, paid - earnedTotal), platform, experts };
 }
+
+// ---- v7: someone else pays
+export const GIFT_MIN_PAISE = 100_00; // ₹100
+export const GIFT_MAX_PAISE = 20_000_00; // ₹20,000
+export const AHEAD_MAX_PAISE = 50_000_00; // a sponsor can pay ahead up to ₹50,000 for one case
+
+export interface CreditPot {
+  id: string;
+  available: number;
+}
+// a sitting is paid from credit only when one pot covers it in full; the case's own sponsor credit
+// is used before a gift, and the smallest pot that fits, so larger pots stay whole for longer sittings
+export function pickCredit(amount: number, casePots: CreditPot[], giftPots: CreditPot[]): CreditPot | null {
+  const fit = (pots: CreditPot[]) => pots.filter((p) => p.available >= amount).sort((a, b) => a.available - b.available)[0] ?? null;
+  return amount > 0 ? (fit(casePots) ?? fit(giftPots)) : null;
+}
+
+// what is still to pay on a case if every remaining billable sitting is held in full: the
+// suggested "pay ahead for the rest" amount on a sponsor's page
+export function remainingTotal(sittings: { billable: boolean; status: string; minutes: number; experts: RateLine[] }[], paidSittingIds: Set<string>, ids: string[]): number {
+  return sittings.reduce((n, s, i) => (s.billable && !paidSittingIds.has(ids[i]) && ["planned", "proposing", "scheduled"].includes(s.status) ? n + priceSitting(s.minutes, s.experts) : n), 0);
+}
+
+// Indian mobiles as 10 digits; numbers abroad in international form (+971…, +44…)
+export function normalizePayerPhone(raw: string): string | null {
+  const t = raw.trim();
+  if (t.startsWith("+")) {
+    const d = t.slice(1).replace(/[\s-]/g, "");
+    if (!/^\d{8,15}$/.test(d)) return null;
+    return d.startsWith("91") && d.length === 12 ? d.slice(2) : `+${d}`;
+  }
+  const d = t.replace(/\D/g, "").slice(-10);
+  return /^[6-9]\d{9}$/.test(d) ? d : null;
+}

@@ -5,20 +5,13 @@ import { internalCall } from "./http/internal-client.js";
 import { inTx } from "./db/pool.js";
 import { priceSitting, settle, type RateLine } from "./domain/money.js";
 import type { PaymentProvider } from "./provider/sandbox.js";
+import { refundSponsorCredits, registerSponsors, type Quote } from "./sponsors.js";
+import { inr, msg } from "./domain/messages.js";
+
+const NOTIFY_URL = process.env.NOTIFY_SERVICE_URL ?? "http://notify-service:4004";
 
 const CASE_URL = process.env.CASE_SERVICE_URL ?? "http://case-service:4001";
 
-interface Quote {
-  sittingId: string;
-  caseId: string;
-  ownerId: string;
-  caseStatus: string;
-  status: string;
-  label: string;
-  minutes: number;
-  billable: boolean;
-  experts: { id: string; name: string; ratePaise: number; isFree: boolean }[];
-}
 
 export function buildApp(db: pg.Pool, provider: PaymentProvider) {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
@@ -29,8 +22,9 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
     const p = await db.query("SELECT * FROM payments WHERE id = $1", [id]);
     const lines = await db.query("SELECT expert_id, expert_name, rate_paise FROM payment_lines WHERE payment_id = $1", [id]);
     const r = p.rows[0];
-    return { id: r.id, caseId: r.case_id, sittingId: r.sitting_id, label: r.label, minutes: r.minutes, amountPaise: r.amount_paise, refundedPaise: r.refunded_paise, status: r.status, method: r.method, providerRef: r.provider_ref, paidAt: r.paid_at, lines: lines.rows };
+    return { id: r.id, caseId: r.case_id, sittingId: r.sitting_id, label: r.label, minutes: r.minutes, amountPaise: r.amount_paise, refundedPaise: r.refunded_paise, status: r.status, method: r.method, providerRef: r.provider_ref, paidAt: r.paid_at, payerKind: r.payer_kind, payerName: r.payer_name, lines: lines.rows };
   };
+  const sponsors = registerSponsors(app, { db, provider, paymentView });
 
   // step 1: price the sitting from the case's frozen rates and open a payment (or reuse the open one)
   app.post<{ Body: { sittingId: string } }>(
@@ -42,8 +36,12 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
       if (q.ownerId !== c.id) throw new HttpError(404, "not_found");
       if (q.caseStatus !== "active") throw new HttpError(409, "case_not_active");
       const existing = await db.query("SELECT id, status FROM payments WHERE sitting_id = $1", [q.sittingId]);
-      if (existing.rows[0]) return { payment: await paymentView(existing.rows[0].id), free: false };
+      if (existing.rows[0] && existing.rows[0].status !== "pending") return { payment: await paymentView(existing.rows[0].id), free: false };
       if (q.status !== "scheduled" || !q.billable) throw new HttpError(409, "not_payable", "Confirm a time for this sitting first");
+      // v7: credit someone paid ahead (or a gift) pays the sitting when it covers it in full
+      const credit = await sponsors.payFromCredit(q);
+      if (credit) return { payment: await paymentView(credit.paymentId), free: false, credit: { from: credit.from } };
+      if (existing.rows[0]) return { payment: await paymentView(existing.rows[0].id), free: false };
       const lines: RateLine[] = q.experts.map((e) => ({ expertId: e.id, ratePaise: e.ratePaise }));
       const amount = priceSitting(q.minutes, lines);
       if (amount === 0) {
@@ -174,10 +172,18 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
   });
 
   // ---- internal
+  // money back goes to whoever paid: the family's card, the sponsor's card, or back into the credit
+  // it came from (a sponsor's leftover credit is refunded when the case closes; a gift stays a gift)
   async function refund(tx: pg.PoolClient, p: Record<string, any>, amount: number) {
     if (amount <= 0) return;
-    const r = await provider.refund(p.provider_ref, amount);
-    await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise, ref) VALUES ($1,$2,$3,'refund',$4,$5)", [p.id, p.case_id, `payer:${p.payer_id}`, amount, r.refundRef]);
+    if (p.payer_kind === "credit") {
+      await tx.query("UPDATE credits SET used_paise = used_paise - $2 WHERE id = $1", [p.credit_id, amount]);
+      await tx.query("INSERT INTO ledger (payment_id, case_id, credit_id, account, kind, amount_paise) VALUES ($1,$2,$3,$4,'credit_return',$5)", [p.id, p.case_id, p.credit_id, `credit:${p.credit_id}`, amount]);
+    } else {
+      const r = await provider.refund(p.provider_ref, amount);
+      const account = p.payer_kind === "sponsor" ? `sponsor:${p.sponsor_id}` : `payer:${p.payer_id}`;
+      await tx.query("INSERT INTO ledger (payment_id, case_id, account, kind, amount_paise, ref) VALUES ($1,$2,$3,'refund',$4,$5)", [p.id, p.case_id, account, amount, r.refundRef]);
+    }
     await tx.query("UPDATE payments SET refunded_paise = refunded_paise + $2 WHERE id = $1", [p.id, amount]);
   }
 
@@ -189,7 +195,7 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
          COALESCE(sum(amount_paise) FILTER (WHERE kind = 'charge'),0)::bigint AS collected,
          COALESCE(sum(amount_paise) FILTER (WHERE kind = 'refund'),0)::bigint AS refunded,
          COALESCE(sum(amount_paise) FILTER (WHERE kind IN ('platform_fee','no_join_platform','forfeit')),0)::bigint AS platform
-       FROM ledger GROUP BY case_id`,
+       FROM ledger WHERE case_id IS NOT NULL GROUP BY case_id`,
     );
     return { cases: rows.map((r) => ({ caseId: r.case_id, collectedPaise: Number(r.collected), refundedPaise: Number(r.refunded), platformPaise: Number(r.platform) })) };
   });
@@ -222,7 +228,7 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
   app.post<{ Body: { caseId: string; forfeit?: boolean | "platform" } }>("/internal/cases/close", async (req) => {
     requireInternal(req);
     const { caseId, forfeit } = req.body;
-    await inTx(db, async (tx) => {
+    const returned = await inTx(db, async (tx) => {
       const open = await tx.query("SELECT * FROM payments WHERE case_id = $1 AND status = 'paid' FOR UPDATE", [caseId]);
       for (const p of open.rows) {
         if (forfeit === "platform") {
@@ -254,8 +260,16 @@ export function buildApp(db: pg.Pool, provider: PaymentProvider) {
          ON CONFLICT (expert_id, case_id) DO NOTHING`,
         [caseId],
       );
+      // after the sittings: whatever a sponsor paid ahead and wasn't spent goes back to them
+      return refundSponsorCredits(tx, provider, caseId);
     });
-    return { ok: true };
+    if (returned.length) {
+      const q = await internalCall<{ caseName: string; caseLanguage: string }>(CASE_URL, `/internal/cases/${caseId}/pay-view`).catch(() => null);
+      for (const r of returned.filter((x) => /^[6-9]\d{9}$/.test(x.phone))) {
+        await internalCall(NOTIFY_URL, "/internal/sms", { method: "POST", body: { phone: r.phone, template: "sponsor_refund", body: msg(q?.caseLanguage, "sponsor_refund", { case: q?.caseName ?? "Your family's case", amount: inr(r.amount) }) } }).catch(() => null);
+      }
+    }
+    return { ok: true, sponsorRefunds: returned.length };
   });
 
   return app;
